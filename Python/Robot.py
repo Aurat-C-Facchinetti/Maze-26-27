@@ -1,11 +1,11 @@
 import time
 import serial
-from Coordinate import Coordinate
+from Coordinata import Coordinata
 
 
 class Robot:
     def __init__(self):
-        self.coordinata = Coordinate()
+        self.coordinata = Coordinata()
         self.seriale = None
         self.gradi = 0
 
@@ -17,6 +17,7 @@ class Robot:
         while comandoRicevuto != parCommand:
             comandoRicevuto = self.seriale.readline().decode('utf-8').rstrip()
             time.sleep(0.01)
+        return True
 
 
     def checkConfermaMovimento(self):
