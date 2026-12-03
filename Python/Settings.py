@@ -1,3 +1,7 @@
+CAMERE = [("sinistra", "/dev/serial/by-id/usb-OpenMV_..."),
+          ("destra",   "/dev/serial/by-id/usb-OpenMV_...")]
+VITTIME_DURATA_SCANSIONE = 1.0
+
 VIEW_W, VIEW_H = 640, 480      # fixed window
 CELL = 20                      # constant cell size
 VIEW_COLS = VIEW_W // CELL     # 32
