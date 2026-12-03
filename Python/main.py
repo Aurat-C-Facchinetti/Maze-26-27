@@ -42,8 +42,8 @@ def main():
     print(f"::::::::: Muri iniziali rilevati (bitmask): {int(m.walls[ry, rx])} ::::::::::")
     print("=" * 60 + "\n")
 
-    # Prima ricerca vittime nella cella di partenza
-    world.scansiona_vittime()
+    # Prima ricerca vittime nella cella di partenza (da fermo)
+    world.scansiona_vittime(da_fermo=True)
 
     # ========== FINE SCANSIONE INIZIALE ==========[cite: 8]
 
@@ -119,7 +119,7 @@ def main():
             return None
 
         elif k == ord('v') or k == ord('V'):
-            # Cerca vittime nella cella corrente (anche dove la mappa non segna muri)
+            # Cerca vittime nella cella corrente da fermo (anche dove la mappa non segna muri)
             print(world.scansiona_vittime(forza=True))
             return None
 
@@ -244,6 +244,7 @@ def main():
                     on_step=on_step,
                     stop_when_home=(world.mode == 'to_home')
                 )
+                world.pausa_vittime()    # percorso finito o interrotto: spengo le camere
 
                 if completed:
                     print("\n" + "=" * 60)
