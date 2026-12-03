@@ -54,49 +54,37 @@ TRIG = [
 ]
 
 
+def bilancia_bianco(img_bgr):
+    """Corregge la dominante di colore (es. camera bluastra): prende i pixel
+    piu' chiari (lo sfondo bianco del foglio), calcola la loro media per canale
+    e scala B, G, R in modo che diventino grigio neutro."""
+    grigio = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    chiari = grigio >= np.percentile(grigio, 70)
+    rif = img_bgr[chiari].reshape(-1, 3).astype(np.float32).mean(axis=0)
+    guadagno = rif.mean() / np.maximum(rif, 1.0)
+    out = img_bgr.astype(np.float32) * guadagno
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def classifica_hsv(hsv):
-    """Dato UN pixel in formato HSV, restituisce il nome del colore.
+    """Dato UN pixel HSV (DOPO bilancia_bianco) restituisce il nome del colore."""
+    h, s, v = int(hsv[0]), int(hsv[1]), int(hsv[2])
 
-    Cos'e' HSV? E' un modo alternativo a RGB/BGR di descrivere un colore:
-      H (Hue, tinta)        = "che colore e'" (rosso, verde, blu...).
-                              In OpenCV va da 0 a 179.
-      S (Saturation)        = quanto e' "puro" il colore (0 = grigio/bianco,
-                              255 = colore vivido). Range 0-255.
-      V (Value, luminosita')= quanto e' chiaro (0 = nero, 255 = massima luce).
-    Il vantaggio: la tinta (H) cambia poco se cambia la luce della stanza,
-    quindi il riconoscimento e' piu' stabile rispetto a usare BGR.
-    """
-    h, s, v = hsv  # "spacchettiamo" i tre valori del pixel
-
-    # Se la luminosita' e' molto bassa, qualunque sia la tinta e' nero
-    if v < 80:
+    if v < 42:                       # nero vero (il verde scuro del bersaglio ha V~60)
         return "nero"
-
-    # Poca saturazione + molta luce = bianco (lo sfondo del foglio)
-    if s < 35 and v > 180:
+    if s < 60 and v > 120:           # sfondo bianco/grigio
         return "bianco"
-
-    # Ora decidiamo il colore in base alla tinta (H, da 0 a 179).
-    # Rosso: sta a CAVALLO dell'inizio e della fine della scala,
-    # quindi servono due intervalli.
-    if (0 <= h <= 10) or (165 <= h <= 179):
-        return "rosso"
-    # Giallo
-    elif 11 <= h <= 32:
-        return "giallo"
-    # Verde
-    elif 33 <= h <= 85:
-        return "verde"
-    # Blu
-    elif 86 <= h <= 135:
-        return "blu"
-    else:
-        # Siamo nelle tinte rimaste (136-164, viola/magenta) che non ci
-        # interessano: le trattiamo come "nero".
-        # (Nota: i due return qui sotto restituiscono la stessa cosa.)
-        if v < 70:
-            return "nero"
+    if s < 40:                       # grigio scuro/ombra: lo tratto come nero
         return "nero"
+    if h <= 12 or h >= 160:
+        return "rosso"
+    elif h <= 34:
+        return "giallo"
+    elif h <= 88:
+        return "verde"
+    elif h <= 135:
+        return "blu"
+    return "nero"
 
 
 def leggi_anelli_geometrici(get_hsv_func, cx, cy, R):
@@ -166,65 +154,41 @@ def verifica_anelli_consecutivi(anelli):
 
 
 def trova_target_opencv(img_bgr, img_hsv):
-    """Trova nell'immagine il bersaglio circolare.
+    """Trova il bersaglio circolare. Ritorna (cx, cy, raggio) oppure None.
 
-    Restituisce (x_centro, y_centro, raggio) oppure None se non trova nulla.
+    img_bgr / img_hsv devono essere GIA' bilanciati (bilancia_bianco).
+    Maschera = tutto cio' che NON e' sfondo (colorato oppure scuro)."""
+    sat = img_hsv[:, :, 1]
+    val = img_hsv[:, :, 2]
+    sfondo = (sat < 60) & (val > 120)
+    mask = (~sfondo).astype(np.uint8) * 255
 
-    Strategia:
-      1. Creo una "maschera": immagine in bianco/nero dove bianco = pixel colorato.
-      2. Pulisco la maschera dal rumore.
-      3. Trovo i "contorni" delle zone bianche.
-      4. Tra i contorni scelgo il piu' grande che somigli a un cerchio.
-    """
-    h, w = img_bgr.shape[:2]  # altezza e larghezza (qui in realta' non servono)
-
-    # --- 1. MASCHERA ---
-    # Teniamo solo i pixel con saturazione >= 30 e luminosita' >= 30,
-    # cioe' quelli "colorati". Il bianco/grigio dello sfondo ha bassa
-    # saturazione, quindi viene escluso. Gli array sono [H, S, V].
-    lower_colore = np.array([0, 30, 30])      # limite inferiore
-    upper_colore = np.array([179, 255, 255])  # limite superiore
-    # inRange: pixel dentro l'intervallo -> 255 (bianco), fuori -> 0 (nero)
-    mask = cv2.inRange(img_hsv, lower_colore, upper_colore)
-
-    # --- 2. PULIZIA (operazioni morfologiche) ---
-    # Il "kernel" e' una piccola finestra 7x7 che scorre sulla maschera.
     kernel = np.ones((7, 7), np.uint8)
-    # CLOSE: chiude i buchi neri dentro le zone bianche
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    # OPEN: elimina i puntini bianchi isolati (rumore)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
-    # --- 3. CONTORNI ---
-    # findContours trova i bordi delle zone bianche. RETR_EXTERNAL = solo i
-    # contorni piu' esterni; CHAIN_APPROX_SIMPLE = salva solo i punti utili.
-    contours, _ = cv2.findContours(
-        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    migliore_cerchio = None   # per ora non ho trovato niente
-    max_area = 0              # area del miglior candidato finora
-
-    # --- 4. SCELTA DEL MIGLIOR CANDIDATO ---
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    migliore, best_score = None, 0
     for cnt in contours:
-        area = cv2.contourArea(cnt)          # area della zona in pixel
-        if area < 200:                       # troppo piccola: scarto
+        area = cv2.contourArea(cnt)
+        if area < 500:
             continue
-        # Cerchio piu' piccolo che contiene tutto il contorno
         (x, y), radius = cv2.minEnclosingCircle(cnt)
-        if radius < R_MIN:                   # cerchio troppo piccolo: scarto
+        if radius < R_MIN:
             continue
-        perimeter = cv2.arcLength(cnt, True)  # lunghezza del bordo
-        if perimeter == 0:                    # evito divisione per zero
+        per = cv2.arcLength(cnt, True)
+        if per == 0:
             continue
-        # "Circolarita'": 1.0 = cerchio perfetto, valori bassi = forma allungata
-        # o irregolare. Formula: 4 * pi * area / perimetro^2
-        circularity = 4 * math.pi * (area / (perimeter * perimeter))
-        # Tengo il candidato se e' abbastanza tondo ED e' il piu' grande visto
-        if circularity > 0.3 and area > max_area:
-            max_area = area
-            migliore_cerchio = (x, y, radius)
-
-    return migliore_cerchio
+        circ = 4 * math.pi * area / (per * per)
+        # quanto il contorno riempie il cerchio che lo racchiude (cerchio vero ~0.8-1)
+        riempimento = area / (math.pi * radius * radius)
+        if circ < 0.5 or riempimento < 0.55:
+            continue
+        score = area * circ * riempimento
+        if score > best_score:
+            best_score = score
+            migliore = (x, y, radius)
+    return migliore
 
 
 def main():
@@ -247,6 +211,7 @@ def main():
             break  # niente frame: esco dal ciclo
 
         # Converto l'immagine da BGR a HSV (tutta in una volta)
+        img_bgr = bilancia_bianco(img_bgr)
         img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
         h, w = img_bgr.shape[:2]  # altezza e larghezza dell'immagine
 
