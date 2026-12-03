@@ -68,6 +68,9 @@ def main():
         elif k in (KEY_S, KEY_SU):
             world.flip_direction()
             return 'repath'
+        elif k == ord('v') or k == ord('V'):
+            print(world.gestore_vittime.scansiona_cella(forza=True))
+            return None
 
         # --- MODIFICA MAPPA (NON interrompe autopilot) ---[cite: 8]
         elif k == ord('1'):
