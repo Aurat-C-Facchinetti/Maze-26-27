@@ -82,25 +82,53 @@ class World:
         self.vittime[self.current_floor][(x, y)] = {'type': tipo, 'side': lato}
         print(f"##### Vittima {tipo} ({lato}) registrata al piano {self.current_floor} in ({x},{y}) #####")
 
+    # ---------- Vittime (telecamere OpenMV) ----------
     def on_vittima(self, v):
         """Chiamato dal GestoreVittime quando trova una vittima nuova.
-        v = dict con piano, x, y, lato, tipo (FELICE/TRISTE/NEUTRA/TARGET), dettagli."""
-        print(f"##### VITTIMA {v['tipo']} lato {v['lato']} in ({v['x']},{v['y']}) #####")
+        v = dict con piano, x, y, lato, dir, tipo (FELICE/TRISTE/NEUTRA/TARGET), dettagli."""
+        print(f"##### VITTIMA {v['tipo']} lato {v['lato']} in ({v['x']},{v['y']}) piano {v['piano']} #####")
         self.rilascia_kit(v)
 
     def rilascia_kit(self, v):
         # TODO: inviare all'Arduino il comando di rilascio kit (protocollo da definire)
         pass
 
-    def scansiona_vittime(self, forza=False):
-        """Cerca vittime nella cella corrente (robot fermo). Non blocca mai il robot."""
+    def scansiona_vittime(self, forza=False, da_fermo=False):
+        """Da chiamare a robot fermo, DOPO la lettura dei muri della cella corrente:
+        attribuisce gli avvistamenti ai muri e registra le vittime. Non blocca mai il robot.
+        da_fermo=True: in piu' fa una sosta con le camere sui muri senza vittima (cella di partenza).
+        forza=True: sosta ignorando muri e vittime gia' trovate (solo per prove)."""
         if self.gestore_vittime is None:
             return []
         try:
-            return self.gestore_vittime.scansiona_cella(forza=forza)
+            if da_fermo and not forza:
+                return self.gestore_vittime.aggiorna() + self.gestore_vittime.scansiona_cella()
+            return self.gestore_vittime.aggiorna(forza=forza)
         except Exception as e:
             print(f"##### Errore ricerca vittime: {e} #####")
             return []
+
+    def gestore_inizia_movimento(self):
+        if self.gestore_vittime is not None:
+            try:
+                self.gestore_vittime.inizia_movimento()
+            except Exception as e:
+                print(f"##### Errore vittime (inizio movimento): {e} #####")
+
+    def gestore_fine_movimento(self, ok):
+        if self.gestore_vittime is not None:
+            try:
+                self.gestore_vittime.fine_movimento(ok)
+            except Exception as e:
+                print(f"##### Errore vittime (fine movimento): {e} #####")
+
+    def pausa_vittime(self, scarta=False):
+        """Spegne le camere (prima di ruotare, a fine percorso, dopo un LoP)."""
+        if self.gestore_vittime is not None:
+            try:
+                self.gestore_vittime.pausa(scarta=scarta)
+            except Exception as e:
+                print(f"##### Errore vittime (pausa): {e} #####")
 
     def handle_lop(self):
         while True:
@@ -110,6 +138,7 @@ class World:
             time.sleep(0.05)
             lop_interrupt.off()
             self.lop_event.set()
+            self.pausa_vittime(scarta=True)   # il robot viene spostato: butto cronologia e avvistamenti
 
     def shutdown(self):
         print("SHUTDOWN WORLD in corso")
@@ -133,6 +162,7 @@ class World:
 
     # ---------- Gestione movimento tramite Robot ----------
     def rotate_left(self):
+        self.pausa_vittime()
         self.robot.gradi -= 90
         self.robot.gradi = ((self.robot.gradi % 360) + 360) % 360
         self.robot.seriale.write(b'a090,')
@@ -141,6 +171,7 @@ class World:
         self.check_movement_confirmation()
 
     def rotate_right(self):
+        self.pausa_vittime()
         self.robot.gradi += 90
         self.robot.gradi = ((self.robot.gradi % 360) + 360) % 360
         self.robot.seriale.write(b'd090,')
@@ -149,6 +180,7 @@ class World:
         self.check_movement_confirmation()
 
     def flip_direction(self):
+        self.pausa_vittime()
         self.robot.gradi += 180
         self.robot.gradi = ((self.robot.gradi % 360) + 360) % 360
         self.robot.seriale.write(b's,')
@@ -182,6 +214,7 @@ class World:
 
         moved = (nx != rx) or (ny != ry)
         if moved:
+            self.gestore_inizia_movimento()
             self.robot.seriale.write(b'w032,')
             print("------ inviato w032, ------")
             self.robot.checkCommand("True")
@@ -196,7 +229,9 @@ class World:
                     self.robot.coordinata.decrementoY()
 
                 m.visit_current(self.robot.coordinata.y, self.robot.coordinata.x)
+                self.gestore_fine_movimento(True)
             else:
+                self.gestore_fine_movimento(False)
                 if not self.lop_event.is_set():
                     for d_idx in range(4):
                         m.set_wall_absolute(nx, ny, d_idx, 1)
@@ -303,6 +338,7 @@ class World:
             self.get_walls("m002,", 1)
             self.get_walls("m003,", 2)
             self.get_walls("m004,", 3)
+            self.scansiona_vittime()      # robot fermo e muri della cella appena letti
 
             if not self.can_step_to(rx, ry, nx, ny):
                 print(f"::::::::: BLOCCATO! Muro tra ({rx},{ry}) e ({nx},{ny}) ::::::::::")
@@ -322,7 +358,6 @@ class World:
             print(f"::::::::: Movimento riuscito! Nuova posizione: ({rx},{ry}) ::::::::::")
             self.get_color()
             self.check_inclination()
-            self.scansiona_vittime()
 
             if on_step is not None:
                 if on_step():
