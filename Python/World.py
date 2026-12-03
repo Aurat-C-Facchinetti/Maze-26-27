@@ -1,15 +1,14 @@
 from imps import *
 from Settings import *
-from Gestione Colore
-import check_black, check_color
+from GestioneColore import check_black, check_color
 from Mappa import Mappa
 from Robot import Robot
+from GestoreVittime import GestoreVittime
 import threading
 import time
 import cv2
 import reset_button
 from gpiozero import DigitalOutputDevice
-from GestoreVittime import GestoreVittime
 
 lop_interrupt = DigitalOutputDevice(17)
 
@@ -53,7 +52,12 @@ class World:
         self.thread_lop_handler.start()
         print("|||||||| thread pulsante iniziato ||||||||")
 
-        self.gestore_vittime = GestoreVittime(self, on_vittima=self.on_vittima)        
+        # Gestore vittime (telecamere OpenMV): se non parte, il robot va avanti senza
+        self.gestore_vittime = None
+        try:
+            self.gestore_vittime = GestoreVittime(self, on_vittima=self.on_vittima)
+        except Exception as e:
+            print(f"##### Gestore vittime NON avviato: {e} #####")
 
     def current_map(self):
         """Restituisce la mappa del piano corrente."""
@@ -78,6 +82,26 @@ class World:
         self.vittime[self.current_floor][(x, y)] = {'type': tipo, 'side': lato}
         print(f"##### Vittima {tipo} ({lato}) registrata al piano {self.current_floor} in ({x},{y}) #####")
 
+    def on_vittima(self, v):
+        """Chiamato dal GestoreVittime quando trova una vittima nuova.
+        v = dict con piano, x, y, lato, tipo (FELICE/TRISTE/NEUTRA/TARGET), dettagli."""
+        print(f"##### VITTIMA {v['tipo']} lato {v['lato']} in ({v['x']},{v['y']}) #####")
+        self.rilascia_kit(v)
+
+    def rilascia_kit(self, v):
+        # TODO: inviare all'Arduino il comando di rilascio kit (protocollo da definire)
+        pass
+
+    def scansiona_vittime(self, forza=False):
+        """Cerca vittime nella cella corrente (robot fermo). Non blocca mai il robot."""
+        if self.gestore_vittime is None:
+            return []
+        try:
+            return self.gestore_vittime.scansiona_cella(forza=forza)
+        except Exception as e:
+            print(f"##### Errore ricerca vittime: {e} #####")
+            return []
+
     def handle_lop(self):
         while True:
             reset_button.wait_for_press()
@@ -89,9 +113,10 @@ class World:
 
     def shutdown(self):
         print("SHUTDOWN WORLD in corso")
+        if self.gestore_vittime is not None:
+            self.gestore_vittime.chiudi()
         self.stop_event.set()
         self.run_event.set()
-        self.gestore_vittime.chiudi()
         if self.thread_check_black.is_alive():
             self.thread_check_black.join()
         print("SHUTDOWN WORLD completo")
@@ -263,9 +288,6 @@ class World:
             else:
                 self.rotate_right()
 
-    def on_vittima(self, v):
-        print("VITTIMA:", v["tipo"], v["lato"], (v["x"], v["y"]))
-    
     def follow_path(self, path, on_step=None, stop_when_home=False):
         m = self.current_map()
         for idx, (nx, ny) in enumerate(path):
@@ -300,8 +322,7 @@ class World:
             print(f"::::::::: Movimento riuscito! Nuova posizione: ({rx},{ry}) ::::::::::")
             self.get_color()
             self.check_inclination()
-
-            self.gestore_vittime.scansiona_cella()
+            self.scansiona_vittime()
 
             if on_step is not None:
                 if on_step():
