@@ -12,7 +12,7 @@ Regola di registrazione (per ogni muro = piano, cella, direzione assoluta):
   - se su quel muro c'e' gia' una vittima              -> scartato
   - altrimenti                                          -> vittima registrata
 
-Hook da chiamare nel robot (vedi documentazione):
+Hook da chiamare nel robot:
   inizia_movimento()   subito prima di mandare il comando di avanzamento
   fine_movimento(ok)   appena il movimento e' confermato (o fallito)
   pausa()              prima di ruotare / a fine percorso
@@ -251,8 +251,6 @@ class GestoreVittime:
             if ultimo is not None and (ref is None or ultimo["t1"] >= ref[0]):
                 cella = ultimo["b"] if (ultimo["ok"] and ultimo["b"]) else ultimo["a"]
                 return ultimo["piano"], cella, ultimo["gradi"]
-            if ref is not None and te >= ref[0] - 0.05:
-                return ref[1], (ref[2], ref[3]), ref[4]
             if ref is not None:
                 return ref[1], (ref[2], ref[3]), ref[4]
         return None
