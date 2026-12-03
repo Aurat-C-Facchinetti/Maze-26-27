@@ -1,4 +1,4 @@
-from settings import *
+from Settings import *
 from imps import *
 import sys
 
@@ -42,6 +42,9 @@ def main():
     print(f"::::::::: Muri iniziali rilevati (bitmask): {int(m.walls[ry, rx])} ::::::::::")
     print("=" * 60 + "\n")
 
+    # Prima ricerca vittime nella cella di partenza
+    world.scansiona_vittime()
+
     # ========== FINE SCANSIONE INIZIALE ==========[cite: 8]
 
     def handle_key(k):
@@ -68,9 +71,6 @@ def main():
         elif k in (KEY_S, KEY_SU):
             world.flip_direction()
             return 'repath'
-        elif k == ord('v') or k == ord('V'):
-            print(world.gestore_vittime.scansiona_cella(forza=True))
-            return None
 
         # --- MODIFICA MAPPA (NON interrompe autopilot) ---[cite: 8]
         elif k == ord('1'):
@@ -116,6 +116,11 @@ def main():
             rx, ry = world.robot.coordinata.x, world.robot.coordinata.y
             map_curr.visited[ry, rx] = 5
             print("::::::::: Casella corrente colorata GRIGIO (checkpoint) ::::::::::")
+            return None
+
+        elif k == ord('v') or k == ord('V'):
+            # Cerca vittime nella cella corrente (anche dove la mappa non segna muri)
+            print(world.scansiona_vittime(forza=True))
             return None
 
         # --- CAMBIO OBIETTIVO (interrompe autopilot) ---[cite: 8]
@@ -172,6 +177,7 @@ def main():
     print("  B = colora casella blu")
     print("  G = controlla inclinazione")
     print("  M = segna checkpoint")
+    print("  V = cerca vittime nella cella corrente")
     print("  Q/ESC = esci")
     print("=" * 60 + "\n")
 
