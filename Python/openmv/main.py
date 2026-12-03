@@ -1,371 +1,373 @@
-# =====================================================================
-#  RICONOSCIMENTO VITTIME - RoboCup Junior Rescue Maze (OpenMV H7 Plus)
-# =====================================================================
-#  COSA FA QUESTO PROGRAMMA, IN BREVE
-#  La camera guarda davanti a se' e, per ogni immagine (frame), cerca
-#  due tipi di "vittima":
-#    1) un BERSAGLIO a cerchi concentrici colorati  -> calcola un punteggio
-#    2) una LETTERA greca nera (phi, psi, omega)     -> la riconosce con una KNN
-#  Quando per alcuni frame di fila vede la stessa cosa, la "conferma".
-#
-#  GLOSSARIO RAPIDO
-#  - Frame      : una singola foto scattata dalla camera (ne arrivano ~15 al secondo)
-#  - Pixel      : un puntino dell'immagine
-#  - Blob       : una macchia di pixel dello stesso colore, attaccati tra loro
-#  - LAB        : un modo di descrivere i colori con 3 numeri
-#                   L = luminosita' (0 nero ... 100 bianco)
-#                   a = da verde (negativo) a rosso (positivo)
-#                   b = da blu (negativo) a giallo (positivo)
-#                 Si usa al posto di RGB perche' resiste meglio ai cambi di luce.
-#  - KNN        : "K vicini piu' prossimi". Per riconoscere una cosa nuova la
-#                 confronta con tanti esempi gia' visti e guarda a chi somiglia di piu'.
-# =====================================================================
+# Riconoscimento faccine + comunicazione USB con Raspberry/PC - OpenMV H7 Plus
+import sensor, time, math, pyb, ustruct, sys
 
-# Moduli (librerie) che il programma usa:
-import sensor, image, time, math, os, ujson
-#   sensor : controlla la camera
-#   image  : funzioni per lavorare sulle immagini e sui colori
-#   time   : orologio (per misurare gli FPS)
-#   math   : seno, coseno, radice quadrata...
-#   os     : per controllare se c'e' la scheda SD
-#   ujson  : per leggere/scrivere file JSON (dove salviamo le lettere imparate)
+# ---- Parametri riconoscimento ----------------------------------------
+MIN_RING_PIX  = 800
+RING_DENSITY  = 0.45
+EYE_ELONG_MIN = 0.08
+EYE_DENS_MIN  = 0.45
+EYE_SIM_MIN   = 0.70
+SEP_MIN, SEP_MAX = 0.30, 0.70
+MOUTH_W_MIN, MOUTH_W_MAX = 0.8, 2.2
+NB            = 7
+RMS_MAX       = 0.012
+C2_CURVE      = 0.008
+C2_FLAT       = 0.006
+VR_FLAT       = 0.15
+VR_MAX        = 0.45
+C1_MAX        = 0.03
+STEP          = 2
 
-# ================= CONFIG GENERALE =================
-# Quanti frame consecutivi devono dare lo stesso risultato per fidarci.
-# Serve a evitare "falsi allarmi" di un solo frame.
-N_STABILE = 4
+HISTORY   = 5
+MIN_VOTES = 3
 
-# ================= CONFIG BERSAGLIO =================
-# Punti che vale ogni colore. La somma dei 5 anelli e' il punteggio finale.
-PESI = {"blu": 2, "verde": 1, "giallo": 0, "rosso": -1, "nero": -2}
+# ---- Parametri USB / invio frame ---------------------------------------
+RUN_AT_BOOT      = True    # True: il riconoscimento parte da solo all'accensione
+MIN_BLOB_PIX     = 300     # un blob conta come "qualcosa" se ha almeno questi pixel
+UNKNOWN_FRAMES   = 3       # frame consecutivi "blob ma nessuna faccina" prima di inviare
+SEND_COOLDOWN_MS = 1500    # pausa minima tra due frame inviati
+JPEG_QUALITY     = 80
+DEBUG            = False   # True: manda info di debug via USB (messaggi tipo 'L')
 
-# Colori "ideali" in LAB (L, a, b). Ogni pixel viene confrontato con questi
-# e prende il nome di quello piu' simile.
-# ATTENZIONE: il verde e' stato tarato sui valori misurati con la TUA camera.
-RIF_LAB = (
-    ("rosso", (53, 80, 67)),
-    ("verde", (15, -23, 21)),
-    ("blu", (32, 79, -108)),
-    ("giallo", (97, -22, 94)),
-    ("nero", (10, 0, 0)),
-    ("bianco", (90, 0, 0)),      # il bianco e' lo sfondo
-)
+# ---- Protocollo: header "<4sBL" = magic 'OMV1', tipo, lunghezza payload --
+MAGIC    = b"OMV1"
+T_RESULT = 0x52   # 'R' testo: FELICE / TRISTE / NEUTRA / NONE (solo quando cambia)
+T_STATUS = 0x53   # 'S' testo: RUNNING / STOPPED
+T_FRAME  = 0x46   # 'F' immagine JPEG a colori
+T_LOG    = 0x4C   # 'L' testo di debug / errori
 
-# Intervalli LAB usati per TROVARE il bersaglio nell'immagine (uno per colore).
-# Formato: (L_min, L_max, a_min, a_max, b_min, b_max).
-# Un pixel "dentro" uno di questi intervalli viene considerato parte del bersaglio.
-SOGLIE_BLOB = [
-    (15, 70, 25, 100, 5, 90),        # rosso
-    (60, 100, -25, 25, 35, 100),     # giallo
-    (15, 65, -90, -15, 5, 70),       # verde
-    (0, 55, -10, 90, -110, -20),     # blu
-    (0, 22, -25, 25, -25, 25),       # nero
-]
-
-R_MIN = 28              # raggio minimo (in pixel): cerchi piu' piccoli sono rumore
-N_ANGOLI = 24           # in quante direzioni "guardiamo" attorno al centro (una ogni 15 gradi)
-PASSI_INTERNI = 5       # quanti raggi diversi controlliamo dentro ogni anello
-
-# Il bersaglio ha 5 anelli, ognuno spesso il 20% del raggio totale.
-# (0.0, 0.2) = dal centro al 20% del raggio, (0.2, 0.4) = dal 20% al 40%, ecc.
-FASCE_ANELLI = [(0.0, 0.2), (0.2, 0.4), (0.4, 0.6), (0.6, 0.8), (0.8, 1.0)]
-
-# Un bersaglio vero ha almeno questo numero di colori diversi.
-# Serve a non scambiare per bersaglio una lettera (che e' tutta nera).
-MIN_COLORI_TARGET = 3
-
-# Tabella precalcolata di coseno e seno per le 24 direzioni.
-# Calcolarla una volta sola all'inizio fa risparmiare tempo ad ogni frame.
-TRIG_T = [(math.cos(2 * math.pi * k / N_ANGOLI), math.sin(2 * math.pi * k / N_ANGOLI))
-          for k in range(N_ANGOLI)]
-
-# ================= CONFIG LETTERE =================
-N_RINGS = 10            # quanti anelli concentrici usiamo per "misurare" la lettera
-N_ANG = 36              # quanti punti campioniamo su ogni anello
-ARMONICHE = (1, 2, 3, 4)  # quali "frequenze" analizziamo (vedi estrai_feature)
-K = 5                   # numero di vicini che votano nella KNN
-SOGLIA_GRIGIO = 90      # un pixel con luminosita' sotto 90 (su 255) e' considerato nero
-SOGLIA_NERO = [(0, 35, -25, 25, -25, 25)]   # intervallo LAB per trovare la lettera nera
-
-# Dove sta il file con le lettere imparate in addestramento:
-# se c'e' la scheda SD usiamo quella, altrimenti la memoria interna.
-try:
-    os.listdir("/sd")
-    FILE_DATI = "/sd/knn_lettere.json"
-except OSError:
-    FILE_DATI = "/flash/knn_lettere.json"
-
-# Tabelle precalcolate di seno e coseno per i punti sugli anelli delle lettere.
-TRIG_L = [(math.cos(2 * math.pi * a / N_ANG), math.sin(2 * math.pi * a / N_ANG))
-          for a in range(N_ANG)]
-# Seno e coseno anche per ogni armonica (servono per il calcolo piu' sotto).
-COSM = {m: [math.cos(2 * math.pi * m * a / N_ANG) for a in range(N_ANG)] for m in ARMONICHE}
-SINM = {m: [math.sin(2 * math.pi * m * a / N_ANG) for a in range(N_ANG)] for m in ARMONICHE}
-
-# Variabili che verranno riempite da carica() leggendo il file:
-#   DATI   = esempi di lettere gia' imparate (con la loro etichetta)
-#   MED/IQR= numeri per "mettere in scala" le misure (vedi scala())
-#   SOGLIA = distanza massima oltre la quale diciamo "lettera sconosciuta"
-DATI, MED, IQR, SOGLIA = [], [], [], 0.0
+# ---- LED ---------------------------------------------------------------
+#  3 lampeggi blu all'avvio  = script partito
+#  verde che lampeggia       = riconoscimento ATTIVO
+#  blu: breve lampo ogni 1 s = riconoscimento FERMO (in attesa di START)
+#  lampo bianco              = comando ricevuto / frame inviato
+#  rosso che lampeggia       = ERRORE nello script (il testo va via USB, tipo 'L')
+LED_R, LED_G, LED_B = pyb.LED(1), pyb.LED(2), pyb.LED(3)
 
 
-# =====================================================================
-#  PARTE 1: BERSAGLIO
-# =====================================================================
-
-def classifica(lab):
-    """Dato un pixel (in LAB) dice di che colore e': rosso, verde, blu...
-    Confronta il pixel con ogni colore di RIF_LAB e sceglie il PIU' VICINO."""
-    L, a, b = lab
-    migliore, dmin = None, 1e12     # dmin parte da un numero enorme
-    for nome, (l0, a0, b0) in RIF_LAB:
-        # Distanza tra il pixel e il colore di riferimento.
-        # La luminosita' (L) conta la meta': cosi' ombre e riflessi disturbano meno.
-        d = (0.5 * (L - l0)) ** 2 + (a - a0) ** 2 + (b - b0) ** 2
-        if d < dmin:                # se e' il piu' vicino finora, lo ricordiamo
-            migliore, dmin = nome, d
-    return migliore
+def leds(r=0, g=0, b=0):
+    LED_R.on() if r else LED_R.off()
+    LED_G.on() if g else LED_G.off()
+    LED_B.on() if b else LED_B.off()
 
 
-def leggi_anelli(img, cx, cy, R):
-    """Legge il colore di ognuno dei 5 anelli del bersaglio.
-    cx, cy = centro del bersaglio, R = raggio totale (in pixel).
-    Restituisce una lista, ad esempio ['nero','rosso','giallo','verde','blu']
-    (dal centro verso l'esterno)."""
-    w, h = img.width(), img.height()
-    anelli = []
-    for r_min, r_max in FASCE_ANELLI:        # ripetiamo per ognuno dei 5 anelli
-        voti = {}                            # conteggio: quante volte vediamo ogni colore
-        for p in range(PASSI_INTERNI):
-            # Raggio (distanza dal centro) a cui guardiamo, dentro questo anello.
-            r = R * (r_min + (r_max - r_min) * (p + 0.5) / PASSI_INTERNI)
-            for c, s in TRIG_T:              # giriamo attorno al centro, direzione per direzione
-                # Coordinate del pixel da controllare. max/min lo tengono dentro l'immagine.
-                x = max(0, min(w - 1, int(cx + r * c)))
-                y = max(0, min(h - 1, int(cy + r * s)))
-                # Prendiamo il colore del pixel, lo convertiamo in LAB e lo classifichiamo.
-                nome = classifica(image.rgb_to_lab(img.get_pixel(x, y)))
-                if nome != "bianco":         # lo sfondo bianco non ci interessa
-                    voti[nome] = voti.get(nome, 0) + 1
-        # Il colore con piu' "voti" vince: cosi' pochi pixel sbagliati non rovinano la lettura.
-        colore, mx = "bianco", 0             # se nessun colore trovato, l'anello e' "bianco" (vuoto)
-        for nome, v in voti.items():
-            if v > mx:
-                colore, mx = nome, v
-        anelli.append(colore)
-    return anelli
+def flash(r, g, b, ms=80):
+    leds(r, g, b)
+    pyb.delay(ms)
+    leds(0, 0, 0)
 
 
-def trova_target(img):
-    """Cerca nell'immagine una zona colorata e rotonda: candidata a essere il bersaglio.
-    Restituisce (x, y, raggio) oppure None se non trova niente."""
-    # find_blobs trova le "macchie" dei colori indicati in SOGLIE_BLOB.
-    # merge=True unisce macchie vicine: cosi' gli anelli concentrici diventano UN solo blob.
-    blobs = img.find_blobs(SOGLIE_BLOB, pixels_threshold=150, area_threshold=150,
-                           merge=True, margin=5)
-    migliore, mx = None, 0
-    for b in blobs:
-        x, y, r = b.enclosing_circle()       # il cerchio piu' piccolo che contiene il blob
-        # Teniamo il blob se e' abbastanza grande, abbastanza rotondo,
-        # e (tra tutti) quello con piu' pixel.
-        if r >= R_MIN and b.roundness() > 0.4 and b.pixels() > mx:
-            mx = b.pixels()
-            migliore = (x, y, r)
-    return migliore
+hb_t = 0
+hb_on = False
 
 
-def leggi_target(img):
-    """Prova a leggere un bersaglio. Restituisce (anelli, punteggio) se ne trova
-    uno VALIDO, altrimenti None."""
-    t = trova_target(img)
-    if not t:
-        return None                          # niente di rotondo: nessun bersaglio
-    cx, cy, R = t
-    anelli = leggi_anelli(img, cx, cy, R)
-    # Controllo di validita': un vero bersaglio ha almeno 3 colori diversi.
-    # Una lettera nera ne avrebbe solo 1, quindi viene scartata.
-    colori = set(c for c in anelli if c != "bianco")
-    if len(colori) < MIN_COLORI_TARGET:
-        return None
-    img.draw_circle(int(cx), int(cy), int(R), color=(255, 255, 255))  # cerchio bianco di debug
-    # Punteggio = somma dei pesi dei 5 anelli (.get(c, 0): colore sconosciuto vale 0).
-    return anelli, sum(PESI.get(c, 0) for c in anelli)
-
-
-# =====================================================================
-#  PARTE 2: LETTERE (con KNN)
-# =====================================================================
-
-def estrai_feature(img, b):
-    """Trasforma una lettera (un blob) in una LISTA DI NUMERI che la descrive.
-    Questi numeri si chiamano "feature". Due lettere uguali hanno numeri simili,
-    anche se ruotate o a distanza diversa. E' il cuore del riconoscimento.
-
-    Idea: disegniamo mentalmente tanti cerchi concentrici sopra la lettera e
-    guardiamo quanto nero incontriamo lungo ognuno. Il risultato non dipende
-    da come e' ruotata la lettera."""
-    cx, cy, R = b.enclosing_circle()
-    R = max(R, 5)                            # raggio minimo di sicurezza
-    W, H = img.width(), img.height()
-    # Ritagliamo un quadrato attorno alla lettera e lo mettiamo in scala di grigi.
-    rx, ry = max(0, int(cx - R)), max(0, int(cy - R))
-    rw, rh = min(W - rx, int(2 * R) + 1), min(H - ry, int(2 * R) + 1)
-    g = img.copy(roi=(rx, ry, rw, rh))
-    g.to_grayscale()
-    lcx, lcy = cx - rx, cy - ry              # centro della lettera nel ritaglio
-
-    f_dark, f_runs, f_harm = [], [], []      # tre gruppi di feature
-    for k in range(N_RINGS):                 # per ogni anello concentrico...
-        r = R * (k + 0.5) / N_RINGS          # ...a questo raggio
-        seg = []                             # lista di 0/1: 1 = nero, 0 = bianco
-        for c, s in TRIG_L:                  # giriamo attorno al centro
-            x, y = int(lcx + r * c), int(lcy + r * s)
-            # Pixel dentro il ritaglio e piu' scuro della soglia -> 1 (nero), altrimenti 0
-            seg.append(1 if (0 <= x < rw and 0 <= y < rh and g.get_pixel(x, y) < SOGLIA_GRIGIO) else 0)
-
-        # FEATURE 1: frazione di nero su questo anello (0 = tutto bianco, 1 = tutto nero)
-        f_dark.append(sum(seg) / N_ANG)
-
-        # FEATURE 2: quanti "tratti neri" separati attraversa l'anello
-        # (contiamo i passaggi da bianco a nero). Distingue per esempio phi da omega.
-        runs = sum(1 for i in range(N_ANG) if seg[i] == 1 and seg[i - 1] == 0)
-        f_runs.append(min(runs, 6) / 6.0)    # limitato a 6 e portato tra 0 e 1
-
-        # FEATURE 3: "armoniche" (matematica di Fourier, versione semplice).
-        # Misurano come il nero e' distribuito lungo l'anello. Il trucco e' che
-        # il loro valore NON cambia se ruoti la lettera.
-        for m in ARMONICHE:
-            re = im = 0.0
-            cm, sm = COSM[m], SINM[m]
-            for i in range(N_ANG):
-                if seg[i]:
-                    re += cm[i]
-                    im += sm[i]
-            f_harm.append(math.sqrt(re * re + im * im) / N_ANG)
-
-    # FEATURE 4: caratteristiche generali del blob:
-    #   fill  = quanto e' "pieno" il cerchio che lo contiene
-    #   solid = quanto la forma e' compatta (senza rientranze)
-    fill = b.pixels() / (math.pi * R * R)
-    solid = b.solidity() if hasattr(b, "solidity") else b.density()
-    # Mettiamo tutto in una unica lista di numeri: il "vettore" della lettera.
-    return f_dark + f_runs + f_harm + [fill, b.elongation(), b.roundness(), solid]
-
-
-def scala(v):
-    """Mette tutte le feature sulla stessa scala. Serve perche' alcune feature hanno
-    numeri grandi e altre piccoli, e senza questo passaggio le grandi
-    "comanderebbero" sulle piccole. MED e IQR sono calcolati in addestramento."""
-    return [(v[j] - MED[j]) / IQR[j] for j in range(len(v))]
-
-
-def manhattan(a, b):
-    """Distanza tra due vettori: somma delle differenze, numero per numero.
-    Piu' e' piccola, piu' le due lettere si somigliano."""
-    return sum(abs(x - y) for x, y in zip(a, b))
-
-
-def predici(vs):
-    """KNN: dato il vettore di una lettera nuova (vs), dice chi e'.
-    Restituisce (etichetta, distanza dal piu' simile)."""
-    # 1) distanza da TUTTI gli esempi imparati, ordinati dal piu' vicino al piu' lontano
-    dist = sorted(((manhattan(vs, v), et) for et, v in DATI), key=lambda t: t[0])
-    # 2) i K piu' vicini "votano"; chi e' piu' vicino pesa di piu'
-    voti = {}
-    for d, et in dist[:K]:
-        voti[et] = voti.get(et, 0) + 1.0 / (d + 1e-6)   # +1e-6 evita divisione per zero
-    # 3) vince l'etichetta con piu' voti; restituiamo anche la distanza migliore
-    return max(voti, key=voti.get), dist[0][0]
-
-
-def carica():
-    """Legge dal file le lettere imparate in addestramento (fatto con lo script di training)."""
-    global MED, IQR, SOGLIA, DATI            # "global": modifichiamo le variabili definite in alto
-    with open(FILE_DATI, "r") as f:
-        d = ujson.load(f)
-    MED, IQR, SOGLIA = d["med"], d["iqr"], d["soglia"]
-    # Mettiamo in scala ogni esempio salvato, pronto per i confronti.
-    DATI = [(et, scala(v)) for et, v in d["raw"]]
-    print("Lettere caricate:", len(DATI), "| soglia:", SOGLIA)
-
-
-def trova_lettera(img):
-    """Cerca nell'immagine il blob nero piu' grande: e' la candidata lettera."""
-    W, H = img.width(), img.height()
-    blobs = img.find_blobs(SOGLIA_NERO, pixels_threshold=300, area_threshold=300,
-                           merge=True, margin=3)
-    migliore, mx = None, 0
-    for b in blobs:
-        # Scartiamo i blob che toccano il bordo: la lettera sarebbe tagliata.
-        if b.x() < 3 or b.y() < 3 or b.x() + b.w() > W - 3 or b.y() + b.h() > H - 3:
-            continue
-        if b.pixels() > mx:                  # teniamo il piu' grande
-            mx = b.pixels()
-            migliore = b
-    return migliore
-
-
-def leggi_lettera(img):
-    """Trova una lettera e la riconosce. Restituisce il nome (es. 'phi') oppure None."""
-    b = trova_lettera(img)
-    if not b:
-        return None                          # nessun blob nero: niente lettera
-    et, d = predici(scala(estrai_feature(img, b)))
-    if d <= SOGLIA:
-        # Abbastanza simile a una lettera nota: rettangolo VERDE e restituiamo il nome.
-        img.draw_rectangle(b.rect(), color=(0, 255, 0))
-        return et
-    # Troppo diversa da tutte quelle imparate: rettangolo ROSSO, "sconosciuta".
-    img.draw_rectangle(b.rect(), color=(255, 0, 0))
-    return None
-
-
-# =====================================================================
-#  PROGRAMMA PRINCIPALE
-# =====================================================================
-
-# --- Preparazione della camera (si fa una volta sola) ---
-sensor.reset()                          # riavvia il sensore
-sensor.set_pixformat(sensor.RGB565)     # immagini a colori
-sensor.set_framesize(sensor.QVGA)       # risoluzione 320x240 pixel
-sensor.skip_frames(time=2000)           # aspetta 2 secondi che la camera si assesti sulla luce
-# Blocchiamo esposizione e bilanciamento del bianco: senza, i colori cambierebbero
-# da un frame all'altro e le soglie LAB smetterebbero di funzionare.
-sensor.set_auto_gain(False)
-sensor.set_auto_whitebal(False)
-
-carica()                                # leggiamo le lettere imparate
-storico = []                            # ricordo degli ultimi risultati (per la conferma)
-clock = time.clock()                    # orologio per misurare gli FPS
-
-# --- Ciclo infinito: ripete tutto per ogni frame ---
-while True:
-    clock.tick()
-    img = sensor.snapshot()             # scatta una foto
-
-    risultato = None                    # cosa abbiamo visto: "T:-3" (bersaglio), "L:phi" (lettera) o None
-    dettaglio = ""                      # info extra da stampare (gli anelli)
-
-    # PRIORITA': prima cerchiamo il bersaglio. Solo se non c'e', cerchiamo una lettera.
-    # (Il centro nero del bersaglio potrebbe altrimenti sembrare una lettera.)
-    t = leggi_target(img)
-    if t:
-        anelli, punti = t
-        risultato = "T:" + str(punti)
-        dettaglio = str(anelli)
+def heartbeat(running):
+    global hb_t, hb_on
+    now = time.ticks_ms()
+    if running:
+        if time.ticks_diff(now, hb_t) >= 300:
+            hb_on = not hb_on
+            hb_t = now
+            leds(0, 1 if hb_on else 0, 0)
     else:
-        let = leggi_lettera(img)
-        if let:
-            risultato = "L:" + let
+        if time.ticks_diff(now, hb_t) >= (100 if hb_on else 900):
+            hb_on = not hb_on
+            hb_t = now
+            leds(0, 0, 1 if hb_on else 0)
 
-    # Aggiungiamo il risultato allo storico e teniamo solo gli ultimi N_STABILE.
-    storico.append(risultato)
-    if len(storico) > N_STABILE:
-        storico.pop(0)                  # butta via il piu' vecchio
 
-    # CONFERMA: se lo storico e' pieno, non e' "niente", e sono TUTTI uguali,
-    # allora siamo sicuri di aver visto una vittima.
-    if (len(storico) == N_STABILE and storico[0] is not None
-            and all(s == storico[0] for s in storico)):
-        print(">>> VITTIMA:", storico[0], dettaglio)
-        # qui puoi inviare via UART: uart.write(storico[0] + "\n")
+for _ in range(3):                       # "sono partito"
+    flash(0, 0, 1, 120)
+    pyb.delay(120)
+
+usb = pyb.USB_VCP()
+usb.setinterrupt(-1)     # i byte 0x03 non devono interrompere lo script
+
+
+def send_msg(t, payload, n=None):
+    if n is None:
+        n = len(payload)
+    if not usb.isconnected():
+        return False
+    try:
+        usb.send(ustruct.pack("<4sBL", MAGIC, t, n), timeout=500)
+        usb.send(payload, timeout=3000)
+        return True
+    except OSError:
+        return False
+
+
+def send_text(t, s):
+    return send_msg(t, s.encode())
+
+
+def make_jpeg(img):
+    try:
+        return img.to_jpeg(quality=JPEG_QUALITY, copy=True)
+    except (AttributeError, TypeError):
+        return img.compressed(quality=JPEG_QUALITY)
+
+
+def send_frame(img):
+    jpg = make_jpeg(img)
+    ok = send_msg(T_FRAME, jpg, jpg.size())
+    flash(1, 1, 1, 60)
+    return ok
+
+
+rx = b""
+
+
+def usb_read(n):
+    """Legge fino a n byte gia' arrivati, senza usare recv(int)."""
+    try:
+        d = usb.read(n)
+    except TypeError:
+        buf = bytearray(n)
+        k = usb.recv(buf, timeout=0)
+        d = bytes(buf[:k]) if k else b""
+    return d if d else b""
+
+
+def poll_commands():
+    """Legge comandi testuali terminati da \\n: START, STOP, STATUS, SNAP."""
+    global rx
+    cmds = []
+    guard = 0
+    while usb.any() and guard < 10:        # leggo a blocchi finche' c'e' qualcosa
+        rx += usb_read(64)
+        guard += 1
+    if len(rx) > 64:
+        rx = b""
+    while b"\n" in rx:
+        line, rx = rx.split(b"\n", 1)
+        line = line.strip().upper()
+        if line:
+            cmds.append(line)
+    return cmds
+
+
+def analyze(ring, inner, mouth_points):
+    if len(inner) != 3:
+        return None, "blob interni: %d (servono 3)" % len(inner)
+
+    best = None
+    for k in range(3):
+        m = inner[k]
+        e1, e2 = [b for i, b in enumerate(inner) if i != k]
+        sx, sy = e2.cx() - e1.cx(), e2.cy() - e1.cy()
+        sep = math.sqrt(sx * sx + sy * sy)
+        mx = m.cx() - (e1.cx() + e2.cx()) / 2
+        my = m.cy() - (e1.cy() + e2.cy()) / 2
+        md = math.sqrt(mx * mx + my * my)
+        if sep < 1 or md < 1:
+            continue
+        p1, p2 = e1.pixels(), e2.pixels()
+        sim = min(p1, p2) / max(p1, p2)
+        if sim < EYE_SIM_MIN:
+            continue
+        if min(e1.elongation(), e2.elongation()) < EYE_ELONG_MIN:
+            continue
+        if min(e1.density(), e2.density()) < EYE_DENS_MIN:
+            continue
+        score = abs((sx * mx + sy * my) / (sep * md))
+        if best is None or score < best[0]:
+            best = (score, e1, e2, m, sep, sim)
+    if best is None:
+        return None, "occhi non validi (simili/ellittici/pieni)"
+    _, e1, e2, m, sep, sim = best
+
+    if not (SEP_MIN < sep / ring.w() < SEP_MAX):
+        return None, "distanza occhi/anello"
+
+    ex, ey = (e2.cx() - e1.cx()) / sep, (e2.cy() - e1.cy()) / sep
+    dx, dy = -ey, ex
+    Ex, Ey = (e1.cx() + e2.cx()) / 2, (e1.cy() + e2.cy()) / 2
+    if dx * (m.cx() - Ex) + dy * (m.cy() - Ey) < 0:
+        dx, dy = -dx, -dy
+    rx_, ry_ = dy, -dx
+
+    us, vs = [], []
+    for (px, py) in mouth_points(m):
+        us.append((px - Ex) * rx_ + (py - Ey) * ry_)
+        vs.append((px - Ex) * dx + (py - Ey) * dy)
+    if len(us) < 20:
+        return None, "bocca troppo piccola"
+    umin, umax = min(us), max(us)
+    W = umax - umin
+    if not (MOUTH_W_MIN < W / sep < MOUTH_W_MAX):
+        return None, "larghezza bocca %.2f" % (W / sep)
+
+    sums, cnt = [0.0] * NB, [0] * NB
+    for u, v in zip(us, vs):
+        k = min(int((u - umin) / W * NB), NB - 1)
+        sums[k] += v
+        cnt[k] += 1
+    if min(cnt) == 0:
+        return None, "bocca discontinua"
+    y = [sums[k] / cnt[k] / W for k in range(NB)]
+    x = [k - (NB - 1) / 2.0 for k in range(NB)]
+    s2 = sum((xi * xi - 4) ** 2 for xi in x)
+    c2 = sum((xi * xi - 4) * yi for xi, yi in zip(x, y)) / s2
+    c1 = sum(xi * yi for xi, yi in zip(x, y)) / sum(xi * xi for xi in x)
+    c0 = sum(y) / NB - 4 * c2
+    rms = math.sqrt(sum((yi - (c2 * xi * xi + c1 * xi + c0)) ** 2
+                        for xi, yi in zip(x, y)) / NB)
+    vr = (max(vs) - min(vs)) / W
+    info = "c2=%.3f c1=%.3f rms=%.3f vr=%.2f" % (c2, c1, rms, vr)
+
+    if rms > RMS_MAX or abs(c1) > C1_MAX or vr > VR_MAX:
+        return None, "bocca non liscia/regolare " + info
+    if c2 < -C2_CURVE:
+        return "FELICE", info
+    if c2 > C2_CURVE:
+        return "TRISTE", info
+    if abs(c2) < C2_FLAT and vr < VR_FLAT:
+        return "NEUTRA", info
+    return None, "curvatura ambigua " + info
+
+
+def classify(gray):
+    """gray = copia in scala di grigi del frame. Ritorna (etichetta, info, n_blob)."""
+    th = gray.get_histogram().get_threshold().value()
+    blobs = gray.find_blobs([(0, th)], pixels_threshold=20,
+                            area_threshold=20, merge=False)
+    nblob = len([b for b in blobs if b.pixels() >= MIN_BLOB_PIX])
+
+    rings = [b for b in blobs if b.pixels() > MIN_RING_PIX
+             and 0.6 < b.w() / b.h() < 1.8 and b.density() < RING_DENSITY]
+    if not rings:
+        return None, "anello non trovato", nblob
+    ring = max(rings, key=lambda b: b.w() * b.h())
+    inner = [b for b in blobs if b is not ring
+             and b.x() > ring.x() and b.y() > ring.y()
+             and b.x() + b.w() < ring.x() + ring.w()
+             and b.y() + b.h() < ring.y() + ring.h()]
+
+    def mouth_points(m):
+        dark = set()
+        for yy in range(m.y(), m.y() + m.h(), STEP):
+            for xx in range(m.x(), m.x() + m.w(), STEP):
+                if gray.get_pixel(xx, yy) <= th:
+                    dark.add((xx, yy))
+        if not dark:
+            return []
+        cx, cy = m.cx(), m.cy()
+        start = min(dark, key=lambda p: (p[0] - cx) ** 2 + (p[1] - cy) ** 2)
+        seen = set([start])
+        stack = [start]
+        while stack:
+            x, y = stack.pop()
+            for ddx in (-STEP, 0, STEP):
+                for ddy in (-STEP, 0, STEP):
+                    q = (x + ddx, y + ddy)
+                    if q in dark and q not in seen:
+                        seen.add(q)
+                        stack.append(q)
+        return list(seen)
+
+    label, info = analyze(ring, inner, mouth_points)
+    return label, info, nblob
+
+
+# ======================= programma principale ===========================
+# Tutto dentro try: se qualcosa va storto il LED rosso lampeggia e l'errore
+# viene mandato via USB (messaggio 'L'), invece di fermarsi in silenzio.
+try:
+    sensor.reset()
+    sensor.set_pixformat(sensor.RGB565)      # frame a colori (il riconoscimento usa una copia grigia)
+    sensor.set_framesize(sensor.QVGA)
+    sensor.skip_frames(time=2000)
+    sensor.set_auto_gain(False)
+    sensor.set_auto_whitebal(False)
+
+    clock = time.clock()
+    running = RUN_AT_BOOT
+    snap_req = False
+    hist = []
+    last_result = "NONE"
+    unknown = 0
+    last_sent = time.ticks_add(time.ticks_ms(), -SEND_COOLDOWN_MS)
+
+    def status():
+        send_text(T_STATUS, "RUNNING" if running else "STOPPED")
+
+    status()
+
+    while True:
+        for cmd in poll_commands():
+            flash(1, 1, 1, 60)                       # comando ricevuto
+            if cmd == b"START":
+                running = True
+                hist, unknown, last_result = [], 0, "NONE"
+                status()
+            elif cmd == b"STOP":
+                running = False
+                status()
+            elif cmd == b"STATUS":
+                status()
+            elif cmd == b"SNAP":
+                snap_req = True
+
+        heartbeat(running)
+
+        if not running and not snap_req:
+            time.sleep_ms(20)
+            continue
+
+        clock.tick()
+        img = sensor.snapshot()              # RGB565, a colori
+
+        if snap_req:
+            send_frame(img)
+            snap_req = False
+        if not running:
+            continue
+
+        gray = img.to_grayscale(copy=True)   # il riconoscimento lavora sulla copia
+        label, info, nblob = classify(gray)
+
+        hist.append(label)
+        if len(hist) > HISTORY:
+            hist.pop(0)
+        best, n = None, 0
+        for l in ("FELICE", "TRISTE", "NEUTRA"):
+            c = hist.count(l)
+            if c > n:
+                best, n = l, c
+        result = best if n >= MIN_VOTES else None
+
+        name = result if result else "NONE"
+        if name != last_result:
+            send_text(T_RESULT, name)
+            last_result = name
+
+        # blob presente ma nessuna faccina riconosciuta -> manda il frame a colori
+        if label is None and nblob > 0:
+            unknown += 1
+        else:
+            unknown = 0
+        if (unknown >= UNKNOWN_FRAMES and result is None
+                and time.ticks_diff(time.ticks_ms(), last_sent) >= SEND_COOLDOWN_MS):
+            send_frame(img)
+            last_sent = time.ticks_ms()
+            unknown = 0
+
+        if DEBUG:
+            send_text(T_LOG, "%s | %s | blob %d | fps %.1f" %
+                      (label, info, nblob, clock.fps()))
+
+except Exception as e:
+    import io
+    buf = io.StringIO()
+    sys.print_exception(e, buf)
+    msg = "ERRORE: " + buf.getvalue()
+    k = 0
+    while True:
+        leds(1, 0, 0)
+        pyb.delay(150)
+        leds(0, 0, 0)
+        pyb.delay(150)
+        if k % 7 == 0:                       # ripeto l'errore ogni ~2 s
+            send_text(T_LOG, msg)
+        k += 1
