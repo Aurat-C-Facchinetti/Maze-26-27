@@ -76,7 +76,7 @@ class Robot:
 
     def trova_muro(self, par_tof, par_dir):
         self.seriale.write(par_tof.encode())
-        if self.checkCommand():
+        if self.checkCommand("True"):
             is_wall = -1
             while is_wall == -1:
                 is_wall = int(self.seriale.readline().decode('utf-8').rstrip())
@@ -86,7 +86,7 @@ class Robot:
 
     def checkInclinazione(self):
         self.seriale.write(b'i,')
-        if self.checkCommand():
+        if self.checkCommand("True"):
             inclination = 999
             while inclination == 999:
                 inclination = float(self.seriale.readline().decode('utf-8').rstrip())
