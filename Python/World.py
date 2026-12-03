@@ -9,6 +9,7 @@ import time
 import cv2
 import reset_button
 from gpiozero import DigitalOutputDevice
+from GestoreVittime import GestoreVittime
 
 lop_interrupt = DigitalOutputDevice(17)
 
@@ -52,6 +53,8 @@ class World:
         self.thread_lop_handler.start()
         print("|||||||| thread pulsante iniziato ||||||||")
 
+        self.gestore_vittime = GestoreVittime(self, on_vittima=self.on_vittima)        
+
     def current_map(self):
         """Restituisce la mappa del piano corrente."""
         return self.piani[self.current_floor]
@@ -88,6 +91,7 @@ class World:
         print("SHUTDOWN WORLD in corso")
         self.stop_event.set()
         self.run_event.set()
+        self.gestore_vittime.chiudi()
         if self.thread_check_black.is_alive():
             self.thread_check_black.join()
         print("SHUTDOWN WORLD completo")
@@ -259,6 +263,9 @@ class World:
             else:
                 self.rotate_right()
 
+    def on_vittima(self, v):
+        print("VITTIMA:", v["tipo"], v["lato"], (v["x"], v["y"]))
+    
     def follow_path(self, path, on_step=None, stop_when_home=False):
         m = self.current_map()
         for idx, (nx, ny) in enumerate(path):
@@ -293,6 +300,8 @@ class World:
             print(f"::::::::: Movimento riuscito! Nuova posizione: ({rx},{ry}) ::::::::::")
             self.get_color()
             self.check_inclination()
+
+            self.gestore_vittime.scansiona_cella()
 
             if on_step is not None:
                 if on_step():
