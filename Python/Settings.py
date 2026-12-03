@@ -1,7 +1,3 @@
-CAMERE = [("sinistra", "/dev/serial/by-id/usb-OpenMV_..."),
-          ("destra",   "/dev/serial/by-id/usb-OpenMV_...")]
-VITTIME_DURATA_SCANSIONE = 1.0
-
 VIEW_W, VIEW_H = 640, 480      # fixed window
 CELL = 20                      # constant cell size
 VIEW_COLS = VIEW_W // CELL     # 32
@@ -28,3 +24,18 @@ KEY_A = ord('a'); KEY_AU = ord('A')
 KEY_S = ord('s'); KEY_SU = ord('S')
 KEY_D = ord('d'); KEY_DU = ord('D')
 # ============================================
+
+# ============================================
+# ---- VITTIME / TELECAMERE OpenMV (GestoreVittime) ----
+# Ogni voce: (lato, porta). Lato = dove e' montata la camera rispetto al robot:
+# "fronte", "destra", "retro" o "sinistra". Porta = percorso seriale della OpenMV;
+# meglio quello stabile in /dev/serial/by-id/ (vedi: ls /dev/serial/by-id),
+# oppure None per cercarla da sola. Esempio con due camere:
+#   CAMERE = [("sinistra", "/dev/serial/by-id/usb-OpenMV_..."),
+#             ("destra",   "/dev/serial/by-id/usb-OpenMV_...")]
+CAMERE = [("fronte", None)]
+VITTIME_DURATA_SCANSIONE = 1.0     # secondi massimi di attesa per ogni cella/lato
+VITTIME_SOLO_SE_MURO = True        # guarda solo i lati dove la mappa segna un muro
+VITTIME_SALVA_FRAME = True         # salva i frame ricevuti (per controllarli dopo)
+VITTIME_DIR_FRAME = "vittime_frames"
+VITTIME_MIN_COLORI = 2             # un bersaglio ha almeno 2 colori diversi negli anelli
