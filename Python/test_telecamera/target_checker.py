@@ -36,7 +36,7 @@ ATTESA_RISPOSTA = 2.0      # secondi prima di avvisare che la camera non rispond
 # ---------------------------------------------------------------- analisi
 def analizza(img_bgr):
     """Ritorna (risultato, immagine annotata)."""
-    img_bgr = T.bilancia_bianco(img_bgr)      # toglie la dominante bluastra della camera
+    img_bgr = T.bilancia_bianco(img_bgr)
     img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     h, w = img_bgr.shape[:2]
 
@@ -53,7 +53,7 @@ def analizza(img_bgr):
         return {"target": False, "motivo": "nessun cerchio"}, out
 
     cx, cy, R = t
-    anelli = T.leggi_anelli_geometrici(get_hsv, cx, cy, R)
+    anelli, medie = T.leggi_anelli_con_medie(get_hsv, cx, cy, R)
     punti = T.punteggio(anelli)
     ripetuti = T.verifica_anelli_consecutivi(anelli)
     distinti = len(set(anelli))
@@ -66,21 +66,29 @@ def analizza(img_bgr):
                 (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
     cv2.putText(out, "Punteggio: %d" % punti, (20, 70),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
-    cv2.putText(out, "Anelli: " + ", ".join(anelli), (20, 100),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+    for i, (nome, (hh, ss, vv)) in enumerate(zip(anelli, medie), 1):
+        testo = "%d) %-7s H%5.1f S%5.1f V%5.1f" % (i, nome, hh, ss, vv)
+        y = 100 + 22 * (i - 1)
+        cv2.putText(out, testo, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
+        cv2.putText(out, testo, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
     if ripetuti:
-        cv2.putText(out, "Consecutivi: " + ", ".join(ripetuti), (20, 130),
+        cv2.putText(out, "Consecutivi: " + ", ".join(ripetuti), (20, 100 + 22 * 5 + 5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
 
     return {"target": is_target, "centro": (round(cx), round(cy)), "raggio": round(R),
-            "anelli": anelli, "punteggio": punti, "ripetuti": ripetuti}, out
+            "anelli": anelli, "medie": medie, "punteggio": punti, "ripetuti": ripetuti}, out
 
 
 def riassunto(nome, r):
-    if not r["target"]:
+    if "anelli" not in r:
         return "%s -> NON TARGET (%s)" % (nome, r.get("motivo", "colori uniformi"))
-    return "%s -> TARGET  punteggio=%d  anelli=%s  consecutivi=%s  centro=%s R=%d" % (
-        nome, r["punteggio"], r["anelli"], r["ripetuti"] or "-", r["centro"], r["raggio"])
+    righe = "\n".join(
+        "    Anello %d: %-7s H=%6.1f S=%6.1f V=%6.1f" % (i, n, h, s, v)
+        for i, (n, (h, s, v)) in enumerate(zip(r["anelli"], r["medie"]), 1))
+    esito = "TARGET" if r["target"] else "NON TARGET (colori uniformi)"
+    return "%s -> %s  punteggio=%d  consecutivi=%s  centro=%s R=%d\n%s" % (
+        nome, esito, r["punteggio"], r["ripetuti"] or "-", r["centro"], r["raggio"], righe)
 
 
 # ------------------------------------------------------------ modo cartella
