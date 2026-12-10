@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Script webcam HSV con output di debug (H,S,V medi per anello) per la taratura."""
+"""Funzioni di riconoscimento bersaglio (HSV)."""
 
-import csv
 import math
-import time
 import cv2
 import numpy as np
 
@@ -13,9 +11,6 @@ PESI = {"blu": 2, "verde": 1, "giallo": 0, "rosso": -1, "nero": -2}
 
 R_MIN = 25
 N_ANGOLI = 24
-DEBUG_CONSOLE = True        # stampa nel terminale a ogni frame (max ogni INTERVALLO_STAMPA s)
-INTERVALLO_STAMPA = 0.5
-FILE_CSV = "calibrazione_hsv.csv"
 
 FASCE_ANELLI = [
     (0.04, 0.18),  # 1° anello (Centro - rosso)
@@ -25,6 +20,8 @@ FASCE_ANELLI = [
     (0.83, 0.96),  # 5° anello (Esterno - verde)
 ]
 
+PASSI_INTERNI = 5
+
 TRIG = [
     (math.cos(2 * math.pi * k / N_ANGOLI), math.sin(2 * math.pi * k / N_ANGOLI))
     for k in range(N_ANGOLI)
@@ -32,29 +29,40 @@ TRIG = [
 
 
 def bilancia_bianco(img_bgr):
+    """Bilanciamento del bianco protetto: agisce solo se c'e' vero bianco."""
     img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     sat = img_hsv[:, :, 1]
     val = img_hsv[:, :, 2]
+
     bianchi = (sat < 35) & (val > 160)
     if np.count_nonzero(bianchi) < (img_bgr.shape[0] * img_bgr.shape[1] * 0.04):
         return img_bgr
+
     rif = img_bgr[bianchi].reshape(-1, 3).astype(np.float32).mean(axis=0)
     media = rif.mean()
     if media < 1.0:
         return img_bgr
-    guadagno = np.clip(media / np.maximum(rif, 1.0), 0.80, 1.20)
+
+    guadagno = media / np.maximum(rif, 1.0)
+    guadagno = np.clip(guadagno, 0.80, 1.20)
+
     out = img_bgr.astype(np.float32) * guadagno
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def classifica_hsv(hsv):
+    """Classifica il colore del pixel in base alle coordinate HSV."""
     h, s, v = int(hsv[0]), int(hsv[1]), int(hsv[2])
+
     if v < 65:
         return "nero"
+
     if s < 40 and v > 140:
         return "bianco"
+
     if s < 55 and v < 110:
         return "nero"
+
     if h <= 12 or h >= 165:
         return "rosso"
     elif h <= 38:
@@ -69,39 +77,42 @@ def classifica_hsv(hsv):
         if s < 50:
             return "nero"
         return "blu"
+
     return "nero"
 
 
-def hsv_medio_fascia(get_hsv_func, cx, cy, R, fascia):
-    """Ritorna (H, S, V) medi della fascia. H e' media circolare (il rosso avvolge 179->0)."""
+def _raggi_fascia(R, fascia):
     r_min_p, r_max_p = fascia
+    return [R * (r_min_p + (r_max_p - r_min_p) * (p + 0.5) / PASSI_INTERNI)
+            for p in range(PASSI_INTERNI)]
+
+
+def hsv_medio_fascia(get_hsv_func, cx, cy, R, fascia):
+    """Ritorna (H, S, V) medi della fascia. H e' una media circolare (rosso a cavallo 179->0)."""
     hs, ss, vs = [], [], []
-    passi = 5
-    for p in range(passi):
-        r = R * (r_min_p + (r_max_p - r_min_p) * (p + 0.5) / passi)
+    for r in _raggi_fascia(R, fascia):
         for c, s in TRIG:
             px = get_hsv_func(int(cx + r * c), int(cy + r * s))
             hs.append(int(px[0]))
             ss.append(int(px[1]))
             vs.append(int(px[2]))
     ang = np.array(hs, dtype=np.float32) * (2 * math.pi / 180.0)
-    h_med = (math.atan2(np.sin(ang).mean(), np.cos(ang).mean()) % (2 * math.pi)) * 180.0 / (2 * math.pi)
+    h_med = (math.atan2(np.sin(ang).mean(), np.cos(ang).mean()) % (2 * math.pi)) \
+        * 180.0 / (2 * math.pi)
     return float(h_med), float(np.mean(ss)), float(np.mean(vs))
 
 
-def leggi_anelli_geometrici(get_hsv_func, cx, cy, R):
+def leggi_anelli_con_medie(get_hsv_func, cx, cy, R):
     """Ritorna (lista colori, lista (H,S,V) medi per anello)."""
     anelli, medie = [], []
     for fascia in FASCE_ANELLI:
-        r_min_p, r_max_p = fascia
         voti = {}
-        passi = 5
-        for p in range(passi):
-            r = R * (r_min_p + (r_max_p - r_min_p) * (p + 0.5) / passi)
+        for r in _raggi_fascia(R, fascia):
             for c, s in TRIG:
                 nome = classifica_hsv(get_hsv_func(int(cx + r * c), int(cy + r * s)))
                 if nome and nome != "bianco":
                     voti[nome] = voti.get(nome, 0) + 1
+
         colore, mx = "nero", 0
         for nome, n in voti.items():
             if n > mx:
@@ -111,11 +122,19 @@ def leggi_anelli_geometrici(get_hsv_func, cx, cy, R):
     return anelli, medie
 
 
+def leggi_anelli_geometrici(get_hsv_func, cx, cy, R):
+    """Come l'originale: ritorna solo la lista dei colori."""
+    anelli, _ = leggi_anelli_con_medie(get_hsv_func, cx, cy, R)
+    return anelli
+
+
 def punteggio(anelli):
+    """Somma i pesi dei colori degli anelli (colori sconosciuti valgono 0)."""
     return sum(PESI.get(c, 0) for c in anelli)
 
 
 def verifica_anelli_consecutivi(anelli):
+    """Cerca anelli ADIACENTI con lo stesso colore e restituisce i colori coinvolti."""
     consecutivi = []
     for i in range(len(anelli) - 1):
         if anelli[i] == anelli[i + 1] and anelli[i] not in consecutivi:
@@ -124,13 +143,16 @@ def verifica_anelli_consecutivi(anelli):
 
 
 def trova_target_opencv(img_bgr, img_hsv):
+    """Trova il bersaglio circolare. Ritorna (cx, cy, raggio) oppure None."""
     sat = img_hsv[:, :, 1]
     val = img_hsv[:, :, 2]
     sfondo = (sat < 45) & (val > 120)
     mask = (~sfondo).astype(np.uint8) * 255
+
     kernel = np.ones((7, 7), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     migliore, best_score = None, 0
     for cnt in contours:
@@ -152,103 +174,3 @@ def trova_target_opencv(img_bgr, img_hsv):
             best_score = score
             migliore = (x, y, radius)
     return migliore
-
-
-def stampa_debug(anelli, medie, p_tot):
-    print("-" * 60)
-    for i, (nome, (h, s, v)) in enumerate(zip(anelli, medie), 1):
-        print(f"Anello {i}: {nome:<7} H={h:6.1f}  S={s:6.1f}  V={v:6.1f}")
-    print(f"Punteggio: {p_tot}")
-
-
-def salva_csv(anelli, medie):
-    nuovo = False
-    try:
-        with open(FILE_CSV, "r", encoding="utf-8"):
-            pass
-    except FileNotFoundError:
-        nuovo = True
-    with open(FILE_CSV, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if nuovo:
-            w.writerow(["timestamp", "anello", "classificato", "H", "S", "V"])
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        for i, (nome, (h, s, v)) in enumerate(zip(anelli, medie), 1):
-            w.writerow([ts, i, nome, f"{h:.1f}", f"{s:.1f}", f"{v:.1f}"])
-    print(f"Valori salvati in {FILE_CSV}")
-
-
-def main():
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Errore: Impossibile aprire la webcam.")
-        return
-
-    print("Webcam HSV avviata. 'q' esci | 'c' stampa HSV | 's' salva HSV su CSV")
-    ultima_stampa = 0.0
-    ultimo = None
-
-    while True:
-        ret, img_bgr = cap.read()
-        if not ret:
-            break
-
-        img_bgr = bilancia_bianco(img_bgr)
-        img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-        h, w = img_bgr.shape[:2]
-
-        def get_hsv(x, y):
-            x = max(0, min(w - 1, x))
-            y = max(0, min(h - 1, y))
-            return img_hsv[y, x]
-
-        t = trova_target_opencv(img_bgr, img_hsv)
-        ultimo = None
-
-        if t is not None:
-            cx, cy, R = t
-            cv2.circle(img_bgr, (int(cx), int(cy)), int(R), (0, 255, 0), 2)
-            cv2.circle(img_bgr, (int(cx), int(cy)), 3, (0, 0, 255), -1)
-
-            anelli, medie = leggi_anelli_geometrici(get_hsv, cx, cy, R)
-            p_tot = punteggio(anelli)
-            ripetuti = verifica_anelli_consecutivi(anelli)
-            ultimo = (anelli, medie, p_tot)
-
-            cv2.putText(img_bgr, f"Punteggio: {p_tot}", (30, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-
-            for i, (nome, (hh, ss, vv)) in enumerate(zip(anelli, medie), 1):
-                testo = f"{i}) {nome:<7} H{hh:5.1f} S{ss:5.1f} V{vv:5.1f}"
-                cv2.putText(img_bgr, testo, (30, 70 + 24 * (i - 1)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
-                cv2.putText(img_bgr, testo, (30, 70 + 24 * (i - 1)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-
-            if ripetuti:
-                cv2.putText(img_bgr, f"ATTENZIONE: Consecutivi {', '.join(ripetuti)}",
-                            (30, 70 + 24 * 5 + 10),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-
-            if DEBUG_CONSOLE and time.time() - ultima_stampa > INTERVALLO_STAMPA:
-                stampa_debug(anelli, medie, p_tot)
-                ultima_stampa = time.time()
-        else:
-            cv2.putText(img_bgr, "Nessun bersaglio trovato", (30, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-
-        cv2.imshow("Riconoscimento Bersaglio - Webcam HSV", img_bgr)
-        tasto = cv2.waitKey(1) & 0xFF
-        if tasto == ord("q"):
-            break
-        elif tasto == ord("c") and ultimo:
-            stampa_debug(*ultimo)
-        elif tasto == ord("s") and ultimo:
-            salva_csv(ultimo[0], ultimo[1])
-
-    cap.release()
-    cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()
